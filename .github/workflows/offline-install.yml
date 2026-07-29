@@ -179,7 +179,6 @@ jobs:
           $env:APPDATA = $testAppData
           $env:LOCALAPPDATA = $testLocalAppData
           & (Join-Path $bundleDir "install.ps1")
-          if ($LASTEXITCODE -ne 0) { throw "Windows installer failed with exit code $LASTEXITCODE" }
 
           @(
             "UV_TEST_USERPROFILE=$testProfile"
@@ -213,16 +212,18 @@ jobs:
             if ($parts.Count -eq 2) { $bundleValues[$parts[0]] = $parts[1] }
           }
           $pythonVersion = $bundleValues["PYTHON_VERSION"]
-          $managedPython = (& uv python find $pythonVersion --managed-python | Select-Object -First 1)
+          $managedPythonOutput = & uv python find $pythonVersion --managed-python
           if ($LASTEXITCODE -ne 0) { throw "uv cannot find the managed Python." }
+          $managedPython = $managedPythonOutput | Select-Object -First 1
           if (-not ([IO.Path]::GetFullPath($managedPython).StartsWith([IO.Path]::GetFullPath($env:UV_TEST_USERPROFILE)))) {
             throw "Python is outside the isolated profile: $managedPython"
           }
 
           $pythonMirror = Join-Path $env:UV_TEST_BUNDLE "payload\python-build-standalone\releases\download"
           Get-ChildItem -LiteralPath $pythonMirror -File -Recurse | Remove-Item -Force
-          $cacheDir = (& uv cache dir | Select-Object -First 1)
+          $cacheDirOutput = & uv cache dir
           if ($LASTEXITCODE -ne 0) { throw "Could not resolve the uv cache directory." }
+          $cacheDir = $cacheDirOutput | Select-Object -First 1
           $fullCacheDir = [IO.Path]::GetFullPath($cacheDir)
           if (-not $fullCacheDir.StartsWith([IO.Path]::GetFullPath($env:UV_TEST_USERPROFILE))) {
             throw "Refusing to clean cache outside isolated profile: $fullCacheDir"
@@ -235,8 +236,9 @@ jobs:
           $env:UV_MANAGED_PYTHON = "1"
           $env:UV_PYTHON_INSTALL_MIRROR = "file:///Z:/definitely-missing-python-mirror"
           $pythonCode = 'import platform; print("uv-offline-smoke:" + platform.python_version())'
-          $output = (& uv run --offline --no-project --python $pythonVersion python -c $pythonCode | Select-Object -Last 1)
+          $runOutput = & uv run --offline --no-project --python $pythonVersion python -c $pythonCode
           if ($LASTEXITCODE -ne 0) { throw "uv run failed with exit code $LASTEXITCODE" }
+          $output = $runOutput | Select-Object -Last 1
           if ($output -ne "uv-offline-smoke:$pythonVersion") {
             throw "Unexpected Python output: $output"
           }

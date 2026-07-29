@@ -106,8 +106,9 @@ if (-not (Test-Path -LiteralPath $UvBin -PathType Leaf)) {
     throw "uv.exe was not installed."
 }
 
-$actualUvVersion = (& $UvBin --version | Select-Object -First 1) -replace '^uv\s+', '' -replace '\s+\(.*$', ''
+$uvVersionOutput = & $UvBin --version
 Assert-LastExitCode -Operation "uv version check"
+$actualUvVersion = ($uvVersionOutput | Select-Object -First 1) -replace '^uv\s+', '' -replace '\s+\(.*$', ''
 if ($actualUvVersion -ne $UvVersion) {
     throw "Installed uv version is $actualUvVersion, expected $UvVersion"
 }
@@ -130,13 +131,15 @@ if ($LASTEXITCODE -ne 0) {
 $env:PATH = "$BinDir;$env:PATH"
 
 Write-Host "[5/5] Verifying the managed Python installation..."
-$PythonBin = (& $UvBin python find $PythonVersion --managed-python | Select-Object -First 1)
+$pythonFindOutput = & $UvBin python find $PythonVersion --managed-python
 Assert-LastExitCode -Operation "uv python find"
+$PythonBin = $pythonFindOutput | Select-Object -First 1
 if (-not (Test-Path -LiteralPath $PythonBin -PathType Leaf)) {
     throw "uv could not find the installed managed Python: $PythonBin"
 }
-$actualPythonVersion = (& $PythonBin -c "import platform; print(platform.python_version())" | Select-Object -First 1)
+$pythonVersionOutput = & $PythonBin -c "import platform; print(platform.python_version())"
 Assert-LastExitCode -Operation "Python version check"
+$actualPythonVersion = $pythonVersionOutput | Select-Object -First 1
 if ($actualPythonVersion -ne $PythonVersion) {
     throw "Installed Python version is $actualPythonVersion, expected $PythonVersion"
 }
@@ -149,4 +152,3 @@ Write-Host "Open a new terminal, then run: uv --version"
 if ($null -ne $backupDir) {
     Write-Host "Previous uv executables were backed up to: $backupDir"
 }
-
