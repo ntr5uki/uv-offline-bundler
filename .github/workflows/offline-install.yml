@@ -1,0 +1,242 @@
+name: Offline install smoke test
+
+on:
+  push:
+    paths:
+      - ".github/workflows/offline-install.yml"
+      - "builder/**"
+      - "templates/**"
+      - "tests/**"
+  pull_request:
+    paths:
+      - ".github/workflows/offline-install.yml"
+      - "builder/**"
+      - "templates/**"
+      - "tests/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-install-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI_UV_VERSION: "0.11.32"
+  CI_PYTHON_VERSION: "3.12.13"
+
+jobs:
+  build-bundles:
+    name: Build offline bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install pinned uv for the builder
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          enable-cache: false
+
+      - name: Check build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in uv curl jq tar unzip 7z sha256sum; do
+            command -v "$tool"
+          done
+
+      - name: Run static tests
+        shell: bash
+        run: bash tests/run.sh
+
+      - name: Build Windows and Linux bundles
+        shell: bash
+        run: |
+          bash builder/build-bundle.sh \
+            --python "$CI_PYTHON_VERSION" \
+            --uv-version "$CI_UV_VERSION" \
+            --target all \
+            --output dist/ci \
+            --yes
+
+      - name: Validate bundle contents
+        shell: bash
+        run: bash tests/validate-bundle.sh dist/ci/*.zip
+
+      - name: Upload bundles for install jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: offline-bundles
+          path: dist/ci/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  test-linux:
+    name: Install and run on Linux
+    needs: build-bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download offline bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: offline-bundles
+          path: artifacts
+
+      - name: Install bundle into an isolated user home
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_zip="$(find artifacts -maxdepth 1 -name '*-linux-x64-glibc.zip' -print -quit)"
+          test -n "$bundle_zip"
+
+          bundle_dir="$RUNNER_TEMP/bundle with spaces/linux"
+          test_home="$RUNNER_TEMP/user home with spaces/linux"
+          mkdir -p "$bundle_dir" "$test_home"
+          unzip -q "$bundle_zip" -d "$bundle_dir"
+
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/.cache"
+          export XDG_CONFIG_HOME="$test_home/.config"
+          export XDG_DATA_HOME="$test_home/.local/share"
+          bash "$bundle_dir/install.sh"
+
+          {
+            echo "UV_TEST_HOME=$test_home"
+            echo "UV_TEST_BUNDLE=$bundle_dir"
+          } >> "$GITHUB_ENV"
+          echo "$test_home/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Python with installed uv and no downloadable Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$UV_TEST_HOME"
+          export XDG_CACHE_HOME="$UV_TEST_HOME/.cache"
+          export XDG_CONFIG_HOME="$UV_TEST_HOME/.config"
+          export XDG_DATA_HOME="$UV_TEST_HOME/.local/share"
+
+          expected_uv="$UV_TEST_HOME/.local/bin/uv"
+          test "$(command -v uv)" = "$expected_uv"
+          uv --version
+
+          python_version="$(awk -F= '$1 == "PYTHON_VERSION" {print $2}' "$UV_TEST_BUNDLE/bundle.env")"
+          managed_python="$(uv python find "$python_version" --managed-python)"
+          case "$managed_python" in
+            "$XDG_DATA_HOME"/uv/python/*) ;;
+            *) echo "Not an isolated uv-managed Python: $managed_python" >&2; exit 1 ;;
+          esac
+
+          # Remove every bundled Python archive and uv cache. Any new Python
+          # installation attempt must now fail instead of silently succeeding.
+          find "$UV_TEST_BUNDLE/payload/python-build-standalone/releases/download" \
+            -type f -delete
+          rm -rf -- "$XDG_CACHE_HOME/uv"
+
+          export UV_OFFLINE=1
+          export UV_MANAGED_PYTHON=1
+          export UV_PYTHON_INSTALL_MIRROR="file:///definitely-missing-python-mirror"
+          output="$(uv run --offline --no-project --python "$python_version" \
+            python -c 'import platform; print("uv-offline-smoke:" + platform.python_version())')"
+          test "$output" = "uv-offline-smoke:$python_version"
+
+  test-windows:
+    name: Install and run on Windows
+    needs: build-bundles
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download offline bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: offline-bundles
+          path: artifacts
+
+      - name: Install bundle into an isolated user profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleZip = Get-ChildItem -LiteralPath artifacts -Filter "*-windows-x64.zip" | Select-Object -First 1
+          if ($null -eq $bundleZip) { throw "Windows bundle was not downloaded." }
+
+          $bundleDir = Join-Path $env:RUNNER_TEMP "bundle with spaces\windows"
+          $testProfile = Join-Path $env:RUNNER_TEMP "user profile with spaces\windows"
+          $testAppData = Join-Path $testProfile "AppData\Roaming"
+          $testLocalAppData = Join-Path $testProfile "AppData\Local"
+          New-Item -Path $bundleDir, $testAppData, $testLocalAppData -ItemType Directory -Force | Out-Null
+          Expand-Archive -LiteralPath $bundleZip.FullName -DestinationPath $bundleDir -Force
+
+          $env:USERPROFILE = $testProfile
+          $env:HOME = $testProfile
+          $env:APPDATA = $testAppData
+          $env:LOCALAPPDATA = $testLocalAppData
+          & (Join-Path $bundleDir "install.ps1")
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer failed with exit code $LASTEXITCODE" }
+
+          @(
+            "UV_TEST_USERPROFILE=$testProfile"
+            "UV_TEST_APPDATA=$testAppData"
+            "UV_TEST_LOCALAPPDATA=$testLocalAppData"
+            "UV_TEST_BUNDLE=$bundleDir"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $testProfile ".local\bin") |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run Python with installed uv and no downloadable Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:USERPROFILE = $env:UV_TEST_USERPROFILE
+          $env:HOME = $env:UV_TEST_USERPROFILE
+          $env:APPDATA = $env:UV_TEST_APPDATA
+          $env:LOCALAPPDATA = $env:UV_TEST_LOCALAPPDATA
+
+          $expectedUv = Join-Path $env:UV_TEST_USERPROFILE ".local\bin\uv.exe"
+          $actualUv = (Get-Command uv -CommandType Application).Source
+          if ([IO.Path]::GetFullPath($actualUv) -ne [IO.Path]::GetFullPath($expectedUv)) {
+            throw "uv resolved to $actualUv instead of $expectedUv"
+          }
+          uv --version
+          if ($LASTEXITCODE -ne 0) { throw "uv is not directly executable." }
+
+          $bundleValues = @{}
+          foreach ($line in Get-Content -LiteralPath (Join-Path $env:UV_TEST_BUNDLE "bundle.env")) {
+            $parts = $line -split "=", 2
+            if ($parts.Count -eq 2) { $bundleValues[$parts[0]] = $parts[1] }
+          }
+          $pythonVersion = $bundleValues["PYTHON_VERSION"]
+          $managedPython = (& uv python find $pythonVersion --managed-python | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { throw "uv cannot find the managed Python." }
+          if (-not ([IO.Path]::GetFullPath($managedPython).StartsWith([IO.Path]::GetFullPath($env:UV_TEST_USERPROFILE)))) {
+            throw "Python is outside the isolated profile: $managedPython"
+          }
+
+          $pythonMirror = Join-Path $env:UV_TEST_BUNDLE "payload\python-build-standalone\releases\download"
+          Get-ChildItem -LiteralPath $pythonMirror -File -Recurse | Remove-Item -Force
+          $cacheDir = (& uv cache dir | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { throw "Could not resolve the uv cache directory." }
+          $fullCacheDir = [IO.Path]::GetFullPath($cacheDir)
+          if (-not $fullCacheDir.StartsWith([IO.Path]::GetFullPath($env:UV_TEST_USERPROFILE))) {
+            throw "Refusing to clean cache outside isolated profile: $fullCacheDir"
+          }
+          if (Test-Path -LiteralPath $fullCacheDir) {
+            Remove-Item -LiteralPath $fullCacheDir -Recurse -Force
+          }
+
+          $env:UV_OFFLINE = "1"
+          $env:UV_MANAGED_PYTHON = "1"
+          $env:UV_PYTHON_INSTALL_MIRROR = "file:///Z:/definitely-missing-python-mirror"
+          $pythonCode = 'import platform; print("uv-offline-smoke:" + platform.python_version())'
+          $output = (& uv run --offline --no-project --python $pythonVersion python -c $pythonCode | Select-Object -Last 1)
+          if ($LASTEXITCODE -ne 0) { throw "uv run failed with exit code $LASTEXITCODE" }
+          if ($output -ne "uv-offline-smoke:$pythonVersion") {
+            throw "Unexpected Python output: $output"
+          }

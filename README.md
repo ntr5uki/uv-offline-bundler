@@ -75,6 +75,17 @@ bash install.sh
 
 ## 测试
 
+仓库包含 `.github/workflows/offline-install.yml`，会先在 Ubuntu 构建 Windows/Linux
+离线包，再分别在 `windows-latest` 和 `ubuntu-latest` 中执行客户安装器。安装后测试会
+删除包内 Python 归档和 uv 缓存，启用 `UV_OFFLINE=1` 与 only-managed Python，最后
+在新的 CI step 中直接运行：
+
+```bash
+uv run --offline --no-project --python <version> python -c '<smoke code>'
+```
+
+这同时验证用户 PATH、uv-managed Python 发现，以及运行阶段没有重新下载 Python。
+
 无需下载的静态测试：
 
 ```bash
